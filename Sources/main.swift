@@ -3,7 +3,7 @@
 //  Automatic keyboard layout switcher for macOS
 //
 //  Build:
-//    swiftc -O -o SalukaKey Sources/main.swift \
+//    swiftc -O -o SalukaKey Sources/LayoutCore.swift Sources/main.swift \
 //           -framework AppKit -framework Carbon
 //
 //  Or use the provided build.sh to create a proper .app bundle.
@@ -18,15 +18,6 @@ import Carbon
 import CoreGraphics
 import UniformTypeIdentifiers
 
-// TISCreateInputSourceList is not auto-bridged into Swift;
-// we import it via @_silgen_name (it was renamed from TISCopyInputSourceList
-// in the dyld shared cache on modern macOS).
-@_silgen_name("TISCreateInputSourceList")
-func TISCreateInputSourceList(
-    _ properties: CFDictionary,
-    _ includeAllInstalled: Bool
-) -> Unmanaged<CFArray>
-
 // Global reference to the app instance, needed because the CGEventTap
 // C callback cannot capture Swift context. (Belt-and-suspenders
 // alongside the refcon pointer.)
@@ -39,27 +30,9 @@ var gApp: SalukaKeyApp!
 /// Time window for detecting a double-shift gesture (seconds).
 private let kDoubleShiftInterval: TimeInterval = 0.30
 
-/// Public release page opened by "Check GitHub for Updates...".
-private let kGitHubReleasesURL =
-    URL(string: "https://github.com/PilotSaluki/Salukakey/releases/latest")!
-
-/// Minimum letters for the spell-check fast path.
-///
-/// Two-letter prefixes are hopelessly ambiguous in Russian (almost
-/// every pair is the start of some word), so we wait for a third
-/// letter before trusting the switch. Two-letter words like "ns"
-/// → "ты" are left to double-Shift.
-private let kAutoSwitchMinChars = 3
-
-/// Minimum letters for the frequency/vowel fallback. Four letters
-/// give the frequency tables enough signal; three-letter fallback
-/// switches were the main source of false positives.
-private let kAutoSwitchFreqMinChars = 4
-
-/// Minimum letters for a whole-word correction at a boundary
-/// (space/punctuation). Two-letter words are worth checking once the
-/// word is complete: "ns" typed in English is not a word, "ты" is.
-private let kBoundaryMinChars = 2
+/// Public GitHub repository page opened from "About SalukaKey".
+private let kGitHubRepoURL =
+    URL(string: "https://github.com/PilotSaluki/Salukakey")!
 
 /// Virtual keycodes (from Carbon/Events.h).
 private let kVK_Delete:     UInt16 = 0x33
@@ -91,548 +64,6 @@ private let kVK_KeypadEnter:   UInt16 = 0x4C
 /// the event-tap callback can recognise (and skip) our own
 /// simulated keystrokes.
 private let kSimulatedEventMarker: Int64 = 0x43_41_52_41   // "CARA"
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// MARK: - KeyStroke
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// A single keystroke recorded in the word buffer.
-struct KeyStroke {
-    let keyCode: UInt16
-    let character: Character
-    let shifted: Bool
-    /// Case of the character that was actually produced. This is not
-    /// the same as `shifted`: Caps Lock also changes the case, and
-    /// the target layout must reproduce the same case.
-    let uppercase: Bool
-
-    init(keyCode: UInt16,
-         character: Character,
-         shifted: Bool,
-         uppercase: Bool? = nil) {
-        self.keyCode = keyCode
-        self.character = character
-        self.shifted = shifted
-        self.uppercase = uppercase ??
-            (character.isLetter ? character.isUppercase : shifted)
-    }
-}
-
-/// A character the user typed, stored so that a double-Shift can
-/// convert the last token even when nothing is selected.
-struct TypedChar {
-    let character: Character
-    let sourceID: String?
-    let keyCode: UInt16
-    let shifted: Bool
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// MARK: - Unicode helpers
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-extension Character {
-    /// True for Basic Latin letters (A-Z, a-z).
-    var isLatinLetter: Bool {
-        guard let s = unicodeScalars.first else { return false }
-        return (0x0041...0x005A).contains(s.value) ||   // A–Z
-               (0x0061...0x007A).contains(s.value)      // a–z
-    }
-
-    /// True for Cyrillic letters (U+0400 – U+04FF).
-    var isCyrillicLetter: Bool {
-        guard let s = unicodeScalars.first else { return false }
-        return (0x0400...0x04FF).contains(s.value)
-    }
-
-    /// True for English vowels (case-insensitive).
-    var isEnglishVowel: Bool {
-        "aeiouAEIOU".contains(self)
-    }
-
-    /// True for Russian vowels (case-insensitive).
-    var isRussianVowel: Bool {
-        "аеёиоуыэюяАЕЁИОУЫЭЮЯ".contains(self)
-    }
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// MARK: - Script enum
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// The dominant script of a keyboard layout, inferred from its
-/// character map.
-enum LayoutScript {
-    case latin
-    case cyrillic
-    case other
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// MARK: - InputSourceManager
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// Wraps the Text Input Source (TIS*) C API with safe Swift helpers.
-/// Builds per-layout character maps via `UCKeyTranslate` so that
-/// we can transliterate text between layouts by physical key position.
-final class InputSourceManager {
-
-    /// keycode → Character for both unshifted and shifted states.
-    struct CharacterMap {
-        let unshifted: [UInt16: Character]    // keycode → char  (no shift)
-        let shifted:   [UInt16: Character]    // keycode → char  (shift held)
-        let reverseUnshifted: [Character: UInt16]
-        let reverseShifted:   [Character: UInt16]
-        let script: LayoutScript
-    }
-
-    /// Cached maps keyed by InputSourceID.
-    private(set) var maps: [String: CharacterMap] = [:]
-
-    init() { rebuildMaps() }
-
-    // ── Querying sources ─────────────────────────────────────
-
-    /// All selectable, enabled keyboard input sources.
-    func enabledSources() -> [TISInputSource] {
-        let conditions: [String: Any] = [
-            kTISPropertyInputSourceCategory as String:
-                kTISCategoryKeyboardInputSource as String,
-            kTISPropertyInputSourceIsEnabled as String: true,
-            kTISPropertyInputSourceIsSelectCapable as String: true
-        ]
-
-        let cfArray = TISCreateInputSourceList(
-            conditions as CFDictionary, false
-        ).takeRetainedValue()
-        guard let list = cfArray as? [TISInputSource] else { return [] }
-        return list
-    }
-
-    /// Currently active keyboard input source.
-    func currentSource() -> TISInputSource? {
-        TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
-    }
-
-    /// InputSourceID string (e.g. "com.apple.keylayout.US").
-    func sourceID(_ src: TISInputSource) -> String? {
-        guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
-        else { return nil }
-        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-    }
-
-    /// Localised human-readable name (e.g. "U.S.", "Russian").
-    func sourceName(_ src: TISInputSource) -> String? {
-        guard let raw = TISGetInputSourceProperty(src, kTISPropertyLocalizedName)
-        else { return nil }
-        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-    }
-
-    /// The InputSourceID of the currently active source, or nil.
-    func currentSourceID() -> String? {
-        currentSource().flatMap { sourceID($0) }
-    }
-
-    // ── Selecting sources ────────────────────────────────────
-
-    func select(_ src: TISInputSource) -> OSStatus {
-        TISSelectInputSource(src)
-    }
-
-    /// Cycle to the next enabled keyboard source and return it.
-    @discardableResult
-    func cycleToNext() -> TISInputSource? {
-        let sources = enabledSources()
-        guard sources.count > 1,
-              let curID = currentSourceID() else { return nil }
-
-        let idx = sources.firstIndex(where: { sourceID($0) == curID }) ?? 0
-        let next = sources[(idx + 1) % sources.count]
-        _ = select(next)
-        return next
-    }
-
-    /// Activate a specific input source by its ID.
-    /// Returns `false` if the source is missing or the system refused
-    /// the selection, so callers can fall back to Unicode injection.
-    @discardableResult
-    func selectByID(_ id: String) -> Bool {
-        guard let src = enabledSources().first(where: { sourceID($0) == id })
-        else { return false }
-        return select(src) == noErr
-    }
-
-    // ── Character maps ───────────────────────────────────────
-
-    /// Rebuild character maps for every enabled keyboard source.
-    /// Called on every input-source notification, but the maps only
-    /// change when the *set* of enabled sources changes — rebuilding
-    /// them on every layout switch would add pointless latency to
-    /// the event tap.
-    func rebuildMaps() {
-        let sources = enabledSources()
-        let ids = sources.compactMap { sourceID($0) }
-        if !maps.isEmpty && Set(ids) == Set(maps.keys) { return }
-
-        maps.removeAll()
-        for src in sources {
-            guard let id = sourceID(src),
-                  let map = buildMap(for: src) else { continue }
-            maps[id] = map
-        }
-        if maps.isEmpty {
-            NSLog("[SalukaKey] Warning: could not build character maps "
-                + "for any enabled input source.")
-        }
-    }
-
-    /// Translate a single Character from one layout to another by
-    /// matching its physical key position (keycode + shift state).
-    func translate(_ ch: Character,
-                   from srcID: String,
-                   to dstID: String) -> Character? {
-        guard let srcMap = maps[srcID],
-              let dstMap = maps[dstID] else { return nil }
-
-        // Try unshifted first, then shifted.
-        if let kc = srcMap.reverseUnshifted[ch] {
-            return dstMap.unshifted[kc]
-        }
-        if let kc = srcMap.reverseShifted[ch] {
-            return dstMap.shifted[kc]
-        }
-        return nil
-    }
-
-    /// Translate an entire string between two layouts.
-    func translateString(_ text: String,
-                         from srcID: String,
-                         to dstID: String) -> String {
-        String(text.map { translate($0, from: srcID, to: dstID) ?? $0 })
-    }
-
-    /// Enabled sources that have a usable character map, in system order.
-    func orderedSources() -> [(id: String, script: LayoutScript)] {
-        enabledSources().compactMap { src in
-            guard let id = sourceID(src), let map = maps[id] else {
-                return nil
-            }
-            return (id, map.script)
-        }
-    }
-
-    /// Pick the best (source, destination) layout pair for `text`.
-    ///
-    /// • Text with Latin/Cyrillic letters is converted from the layout
-    ///   whose script matches the text to a layout with the opposite
-    ///   script (EN ↔ RU).
-    /// • Text with no Latin/Cyrillic letters (a lone symbol, digits)
-    ///   is converted starting from the layout it was typed in, to the
-    ///   next enabled layout.
-    func conversionPair(
-        for text: String,
-        preferredSourceID: String?
-    ) -> (src: String, dst: String)? {
-        let sources = orderedSources()
-        guard sources.count >= 2 else { return nil }
-
-        var latin = 0
-        var cyrillic = 0
-        for ch in text where ch.isLetter {
-            if ch.isLatinLetter       { latin += 1 }
-            else if ch.isCyrillicLetter { cyrillic += 1 }
-        }
-
-        let srcID: String
-        let dstID: String
-
-        if latin > 0 || cyrillic > 0 {
-            let wanted: LayoutScript = latin >= cyrillic ? .latin : .cyrillic
-            let opposite: LayoutScript =
-                wanted == .latin ? .cyrillic : .latin
-
-            if let preferred = preferredSourceID,
-               sources.first(where: { $0.id == preferred })?.script == wanted {
-                srcID = preferred
-            } else if let current = currentSourceID(),
-                      sources.first(where: { $0.id == current })?.script
-                        == wanted {
-                srcID = current
-            } else if let first = sources.first(where: { $0.script == wanted }) {
-                srcID = first.id
-            } else {
-                return nil
-            }
-
-            let after = sourcesAfter(srcID, in: sources)
-            if let destination = after.first(where: { $0.script == opposite })
-                ?? after.first(where: { $0.id != srcID }) {
-                dstID = destination.id
-            } else {
-                return nil
-            }
-        } else {
-            guard let preferred = preferredSourceID ?? currentSourceID(),
-                  sources.contains(where: { $0.id == preferred }),
-                  let destination = sourcesAfter(preferred, in: sources).first
-            else { return nil }
-            srcID = preferred
-            dstID = destination.id
-        }
-
-        return (srcID, dstID)
-    }
-
-    /// EN→RU pairs that live on punctuation keys. Hard-coded on
-    /// purpose: a text string has lost the original keycode, and the
-    /// reverse map cannot always tell whether "," was a real comma or
-    /// the Russian "б" key.
-    private static let enToRuPunctuation: [Character: Character] = [
-        ",": "б", "<": "Б", ".": "ю", ">": "Ю",
-        ";": "ж", ":": "Ж", "'": "э", "\"": "Э",
-        "[": "х", "{": "Х", "]": "ъ", "}": "Ъ",
-        "`": "ё", "~": "Ё", "/": ".", "?": ",",
-    ]
-
-    private static let ruToEnPunctuation: [Character: Character] = [
-        "б": ",", "Б": "<", "ю": ".", "Ю": ">",
-        "ж": ";", "Ж": ":", "э": "'", "Э": "\"",
-        "х": "[", "Х": "{", "ъ": "]", "Ъ": "}",
-        "ё": "`", "Ё": "~", ".": "/", ",": "?",
-    ]
-
-    /// Translate one character for a whole-token conversion.
-    /// The explicit EN↔RU punctuation table takes precedence over the
-    /// reverse keycode map for punctuation.
-    func translateTokenCharacter(_ ch: Character,
-                                 from srcID: String,
-                                 to dstID: String) -> Character {
-        guard let src = maps[srcID], let dst = maps[dstID] else {
-            return translate(ch, from: srcID, to: dstID) ?? ch
-        }
-        if src.script == .latin && dst.script == .cyrillic,
-           let hard = Self.enToRuPunctuation[ch] {
-            return hard
-        }
-        if src.script == .cyrillic && dst.script == .latin,
-           let hard = Self.ruToEnPunctuation[ch] {
-            return hard
-        }
-        return translate(ch, from: srcID, to: dstID) ?? ch
-    }
-
-    /// Convert a whole token (word) between layouts.
-    ///
-    /// - If the token has no letters (a lone symbol), translate it
-    ///   directly: `,` → `б`, `@` → `"`.
-    /// - If the token's letters are valid in the source language,
-    ///   keep its punctuation (real commas/quotes/brackets) and
-    ///   translate only the letters.
-    /// - If the token is not a valid source word (it was typed in the
-    ///   wrong layout), translate letters and leading/internal
-    ///   punctuation; trailing punctuation stays punctuation
-    ///   (`ghbdtn,` → `привет,`).
-    private func convertToken(_ token: String,
-                              from srcID: String,
-                              to dstID: String,
-                              srcScript: LayoutScript) -> String {
-        let chars = Array(token)
-        let letterIndices = chars.indices.filter { chars[$0].isLetter }
-        guard let lastLetter = letterIndices.last else {
-            return String(chars.map {
-                translateTokenCharacter($0, from: srcID, to: dstID)
-            })
-        }
-
-        let letters = String(chars.filter { $0.isLetter })
-        let sourceValid = LanguageHeuristics.isKnownWord(
-            letters, script: srcScript)
-
-        let first = chars.first
-        let pairedQuote = chars.count >= 2
-            && chars.first == chars.last
-            && (first == "\"" || first == "'")
-
-        var out = ""
-        for (index, ch) in chars.enumerated() {
-            if ch.isLetter {
-                out.append(translateTokenCharacter(
-                    ch, from: srcID, to: dstID))
-                continue
-            }
-            if sourceValid {
-                // Real punctuation in a valid source-language word.
-                out.append(ch)
-                continue
-            }
-            if index > lastLetter {
-                // Trailing punctuation is punctuation, not a letter.
-                out.append(ch)
-                continue
-            }
-            if pairedQuote
-                && (index == 0 || index == chars.count - 1) {
-                out.append(ch)
-                continue
-            }
-            out.append(translateTokenCharacter(
-                ch, from: srcID, to: dstID))
-        }
-        return out
-    }
-
-    /// Convert arbitrary text between two layouts. Whitespace is
-    /// preserved; each word is processed independently.
-    func convertText(_ text: String,
-                     from srcID: String,
-                     to dstID: String) -> String {
-        let srcScript = maps[srcID]?.script ?? .other
-        var out = ""
-        var token = ""
-
-        func flush() {
-            guard !token.isEmpty else { return }
-            out += convertToken(token,
-                                from: srcID,
-                                to: dstID,
-                                srcScript: srcScript)
-            token = ""
-        }
-
-        for ch in text {
-            if ch.isWhitespace {
-                flush()
-                out.append(ch)
-            } else {
-                token.append(ch)
-            }
-        }
-        flush()
-        return out
-    }
-
-    /// Sources after `id`, wrapping around to the beginning.
-    private func sourcesAfter(
-        _ id: String,
-        in sources: [(id: String, script: LayoutScript)]
-    ) -> [(id: String, script: LayoutScript)] {
-        guard sources.count > 1,
-              let index = sources.firstIndex(where: { $0.id == id })
-        else { return sources }
-        return (1..<sources.count).map {
-            sources[(index + $0) % sources.count]
-        }
-    }
-
-    /// Map a keycode (+ shift flag) to a character in the given layout.
-    func character(forKeyCode kc: UInt16,
-                   shifted: Bool,
-                   inSourceID id: String) -> Character? {
-        guard let m = maps[id] else { return nil }
-        return shifted ? m.shifted[kc] : m.unshifted[kc]
-    }
-
-    // ── Private: UCKeyTranslate wrapper ──────────────────────
-
-    private func buildMap(for src: TISInputSource) -> CharacterMap? {
-        guard let ptr = TISGetInputSourceProperty(
-            src, kTISPropertyUnicodeKeyLayoutData
-        ) else { return nil }
-
-        let data = Unmanaged<CFData>.fromOpaque(ptr)
-            .takeUnretainedValue() as Data
-
-        return data.withUnsafeBytes { raw -> CharacterMap? in
-            guard let uchr = raw.baseAddress?
-                    .assumingMemoryBound(to: UCKeyboardLayout.self)
-            else { return nil }
-
-            let kbdType = UInt32(LMGetKbdType())
-            var unshifted: [UInt16: Character] = [:]
-            var shifted:   [UInt16: Character] = [:]
-
-            for keyCode: UInt16 in 0..<128 {
-                if let ch = ucKeyTranslate(uchr, keyCode,
-                                           modifiers: 0,
-                                           kbdType: kbdType) {
-                    unshifted[keyCode] = ch
-                }
-                // Shift modifier: bit 1 in the 8-bit modifier field
-                // (shiftKey = 0x0200; >> 8 = 2)
-                if let ch = ucKeyTranslate(uchr, keyCode,
-                                           modifiers: 2,
-                                           kbdType: kbdType) {
-                    shifted[keyCode] = ch
-                }
-            }
-
-            // Build reverse maps (Character → keycode). Iterate in
-            // keycode order and keep the first hit, so the main
-            // keyboard wins over the numeric keypad (both can emit
-            // "." or ",") and the mapping stays deterministic.
-            var revUn: [Character: UInt16] = [:]
-            for kc in unshifted.keys.sorted() {
-                if let ch = unshifted[kc], revUn[ch] == nil {
-                    revUn[ch] = kc
-                }
-            }
-            var revSh: [Character: UInt16] = [:]
-            for kc in shifted.keys.sorted() {
-                if let ch = shifted[kc], revSh[ch] == nil {
-                    revSh[ch] = kc
-                }
-            }
-
-            // Determine the dominant script of this layout.
-            var latinN = 0, cyrN = 0
-            for ch in unshifted.values {
-                if ch.isLatinLetter   { latinN += 1 }
-                if ch.isCyrillicLetter { cyrN += 1 }
-            }
-            let script: LayoutScript
-            if latinN > cyrN && latinN > 5       { script = .latin }
-            else if cyrN > latinN && cyrN > 5    { script = .cyrillic }
-            else                                 { script = .other }
-
-            return CharacterMap(unshifted: unshifted,
-                                shifted:   shifted,
-                                reverseUnshifted: revUn,
-                                reverseShifted:   revSh,
-                                script: script)
-        }
-    }
-
-    /// Low-level UCKeyTranslate call for a single keycode.
-    private func ucKeyTranslate(
-        _ layout: UnsafePointer<UCKeyboardLayout>,
-        _ keyCode: UInt16,
-        modifiers: UInt32,
-        kbdType: UInt32
-    ) -> Character? {
-        var deadKey: UInt32 = 0
-        var chars = [UniChar](repeating: 0, count: 4)
-        var len = 0
-
-        let status = UCKeyTranslate(
-            layout,
-            keyCode,
-            UInt16(kUCKeyActionDown),
-            modifiers,
-            kbdType,
-            UInt32(kUCKeyTranslateNoDeadKeysBit),
-            &deadKey,
-            4,
-            &len,
-            &chars
-        )
-
-        guard status == noErr, len > 0 else { return nil }
-        let s = String(utf16CodeUnits: chars, count: len)
-        guard let ch = s.first,
-              !ch.isNewline, ch != "\0" else { return nil }
-        return ch
-    }
-}
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // MARK: - ShiftTracker
@@ -1015,415 +446,6 @@ final class InputLogger {
     }
 }
 
-/// Scoring engine to decide whether a sequence of keycodes was
-/// typed on the wrong keyboard layout.
-///
-/// **Strategy (v2 — letter-frequency scoring):**
-///
-/// Every letter in every language has a natural frequency.
-/// When someone types "ghbdtn" on EN while meaning Russian "привет",
-/// the English letter-frequency score is low (uncommon combo),
-/// while the Russian score for "привет" is high (common letters).
-///
-/// For each enabled layout we:
-///   1. Map the keycodes to characters via that layout's map.
-///   2. Sum the per-letter frequency weights for that language.
-///   3. If another layout's score beats the current one by a wide
-///      margin (≥ 1.5×), switch.
-///
-/// Additionally, the old vowel-ratio check is kept as a fast-path
-/// for the strongest signals (e.g. 0 % vowels on EN).
-enum LanguageHeuristics {
-
-    // ── Spell-check caches ───────────────────────────────────
-    // The event tap calls the spell checker on every letter. The
-    // same prefixes and words recur constantly, so cache the answers
-    // (including negative ones) and keep the tap fast.
-    private static var spellCache: [String: Bool] = [:]
-    private static var completionCache: [String: Bool] = [:]
-    private static let cacheLock = NSLock()
-    private static let kCacheLimit = 4096
-
-    // ── Letter-frequency tables ──────────────────────────────
-    // Values are relative frequencies (per-thousand) from large
-    // corpora, scaled so the most common letter ≈ 127.
-
-    /// English letter frequencies (source: large corpus analysis).
-    private static let enFreq: [Character: Double] = [
-        "e": 127, "t": 91, "a": 82, "o": 75, "i": 70,
-        "n": 67,  "s": 63, "h": 61, "r": 60, "d": 43,
-        "l": 40,  "c": 28, "u": 28, "m": 24, "w": 24,
-        "f": 22,  "g": 20, "y": 20, "p": 19, "b": 15,
-        "v": 10,  "k":  8, "j":  2, "x":  2, "q":  1,
-        "z":  1,
-    ]
-
-    /// Russian letter frequencies (source: large corpus analysis).
-    private static let ruFreq: [Character: Double] = [
-        "о": 110, "е": 85, "а": 80, "и": 74, "н": 67,
-        "т": 63,  "с": 55, "р": 47, "в": 45, "л": 44,
-        "к": 35,  "м": 32, "д": 30, "п": 28, "у": 26,
-        "я": 20,  "ы": 19, "ь": 17, "г": 17, "з": 16,
-        "б": 16,  "ч": 15, "й": 12, "х": 10, "ж":  9,
-        "ш":  7,  "ю":  6, "ц":  5, "щ":  4, "э":  3,
-        "ф":  3,  "ё":  3, "ъ":  1,
-    ]
-
-    /// Minimum ratio (otherScore / currentScore) to trigger a switch.
-    /// 1.5 = the other layout must score at least 50 % higher.
-    private static let kFreqRatioThreshold: Double = 1.5
-
-    /// Result of one heuristic run, with a trace for the input log.
-    struct Decision {
-        let targetID: String?
-        let trace: String
-    }
-
-    /// Load the system spelling dictionaries before the first word.
-    static func warmUpSpellChecker() {
-        DispatchQueue.main.async {
-            _ = NSSpellChecker.shared.checkSpelling(
-                of: "test", startingAt: 0, language: "en",
-                wrap: false, inSpellDocumentWithTag: 0, wordCount: nil)
-            _ = NSSpellChecker.shared.checkSpelling(
-                of: "тест", startingAt: 0, language: "ru",
-                wrap: false, inSpellDocumentWithTag: 0, wordCount: nil)
-
-        }
-    }
-
-    // ── Public API ───────────────────────────────────────────
-
-    /// Analyse the current word and return a decision plus a trace
-    /// for the input log. `nil` means the word is too short.
-    ///
-    /// Primary signal: the system spell checker. If the typed text is
-    /// not a word in the current language, but the same keycodes form
-    /// a word in another enabled language, switch. This catches words
-    /// like "ерштпы"→"things" that the old frequency tables missed.
-    ///
-    /// Fallback: the original letter-frequency / vowel heuristic for
-    /// slang, names and words absent from the dictionaries.
-    static func suggestedLayout(
-        buffer: [KeyStroke],
-        currentSourceID: String,
-        mgr: InputSourceManager,
-        atBoundary: Bool = false
-    ) -> Decision? {
-        let minimum = atBoundary ? kBoundaryMinChars : kAutoSwitchMinChars
-        guard buffer.count >= minimum else { return nil }
-
-        // ── What was actually typed ──────────────────────────
-        let curLetters = buffer.compactMap { $0.character }
-            .filter { $0.isLetter }
-        guard curLetters.count >= minimum else { return nil }
-        // The raw buffer keeps punctuation that is a letter on the
-        // other layout ("," is "б"); the trace must show it.
-        let rawWord = String(buffer.map { $0.character })
-
-        // The buffer characters are resolved from the *claimed* TIS
-        // source (see `resolvedCharacter`). They therefore describe
-        // what the focused app actually inserted — unlike the CGEvent
-        // Unicode string, which follows the global WindowServer
-        // layout and is wrong whenever an app has a per-app input
-        // source.
-        let effectiveSourceID = currentSourceID
-
-        guard let curMap = mgr.maps[effectiveSourceID] else { return nil }
-
-        // Trust the actual typed characters over the map's script
-        // when they disagree (per-app input-source switching can make
-        // `currentSourceID` lag by one event).
-        let curScript: LayoutScript
-        if !curLetters.isEmpty,
-           curLetters.allSatisfy({ $0.isCyrillicLetter }) {
-            curScript = .cyrillic
-        } else if !curLetters.isEmpty,
-                  curLetters.allSatisfy({ $0.isLatinLetter }) {
-            curScript = .latin
-        } else {
-            curScript = curMap.script
-        }
-
-        let curValid = isValidWord(curLetters, script: curScript)
-        // A non-word prefix can still be the beginning of a real word
-        // ("th" → "this", "gh" → "ghost"). Never hijack those.
-        // At a word boundary the word is complete, so the prefix
-        // guard no longer applies: "игн" is not a Russian word even
-        // though it starts "игнорировать".
-        let curHasCompletions = (atBoundary || curValid != false)
-            ? false
-            : hasCompletions(curLetters, script: curScript)
-        let curFreqScore = frequencyScore(curLetters, script: curScript)
-        let curVowelRatio = vowelRatio(curLetters, script: curScript)
-
-        var bestID: String?
-        var bestScore: Double = 0
-        var trace: [String] = [
-            "\(atBoundary ? "BOUNDARY" : "AUTO") word=\"\(rawWord)\" "
-            + "layout=\(currentSourceID)"
-            + " curValid=\(validText(curValid))"
-            + " prefix=\(curHasCompletions ? "yes" : "no")"
-        ]
-
-        for (otherID, otherMap) in mgr.maps
-            where otherID != effectiveSourceID
-        {
-            let otherChars: [Character] = buffer.compactMap { stroke in
-                mgr.character(forKeyCode: stroke.keyCode,
-                              shifted: stroke.shifted,
-                              inSourceID: otherID)
-            }
-            guard otherChars.count == buffer.count else { continue }
-
-            let otherLetters = otherChars.filter { $0.isLetter }
-            guard otherLetters.count >= minimum else { continue }
-
-            let nativeRatio = scriptMatchRatio(otherLetters,
-                                               script: otherMap.script)
-            guard nativeRatio >= 0.80 else { continue }
-
-            let otherValid = isValidWord(otherLetters,
-                                         script: otherMap.script)
-            let otherHasCompletions = (otherValid == false)
-                ? hasCompletions(otherLetters, script: otherMap.script)
-                : false
-            let otherFreqScore = frequencyScore(otherLetters,
-                                                script: otherMap.script)
-            let otherVowelRatio = vowelRatio(otherLetters,
-                                             script: otherMap.script)
-            let freqRatio = (curFreqScore > 0)
-                ? otherFreqScore / curFreqScore
-                : (otherFreqScore > 0 ? 999 : 0)
-
-            var decision = "keep"
-            var score = 0.0
-
-            // ── 1. Spell-check fast path (primary) ─────────
-            if curValid == false && otherValid == true {
-                // Do not switch if the current text is a plausible
-                // prefix of a word in its own language ("gh" in
-                // "ghost", "gi" in "girl"). Otherwise a 2-letter
-                // prefix would hijack a perfectly good word.
-                if curHasCompletions {
-                    decision = "keep(prefix)"
-                } else {
-                    decision = "SWITCH(spell)"
-                    score = 1000.0 + freqRatio
-                }
-            } else if curValid == true {
-                // Valid in the current language — even if it is also
-                // valid in the other one — never touch it.
-                decision = "keep(spell)"
-            } else if !atBoundary
-                        && curLetters.count >= kAutoSwitchFreqMinChars
-                        && otherLetters.count >= kAutoSwitchFreqMinChars {
-                // ── 2. Frequency / vowel fallback ───────────
-                // Only for words outside the dictionaries. The
-                // candidate must at least be a plausible prefix in
-                // its own language; otherwise we would switch to a
-                // random string that happens to use common letters.
-                if curHasCompletions || !otherHasCompletions {
-                    decision = "keep(prefix)"
-                } else {
-                    let vowelAdvantage = otherVowelRatio - curVowelRatio
-                    let shouldSwitch =
-                        (freqRatio >= kFreqRatioThreshold)
-                        || (curVowelRatio < 0.12 && otherVowelRatio > 0.12)
-                        || (vowelAdvantage > 0.20 && freqRatio > 1.15)
-
-                    if shouldSwitch {
-                        decision = "SWITCH(freq)"
-                        score = freqRatio
-                    }
-                }
-            }
-
-            if score > bestScore {
-                bestScore = score
-                bestID = otherID
-            }
-
-            trace.append(String(
-                format: "  -> %@ word=\"%@\" valid=%@ native=%.2f "
-                    + "freq=%.2f vowels=%.2f/%.2f %@",
-                otherID, String(otherChars), validText(otherValid),
-                nativeRatio, freqRatio, curVowelRatio, otherVowelRatio,
-                decision))
-        }
-
-        return Decision(targetID: bestID,
-                        trace: trace.joined(separator: "\n"))
-    }
-
-    // ── Private helpers ──────────────────────────────────────
-
-    /// Sum of letter frequencies for the given script.
-    /// Higher score = the text looks more like natural language
-    /// in that script.
-    private static func frequencyScore(_ chars: [Character],
-                                       script: LayoutScript) -> Double {
-        let table: [Character: Double]
-        switch script {
-        case .latin:    table = enFreq
-        case .cyrillic: table = ruFreq
-        case .other:    return Double(chars.count) * 30  // neutral
-        }
-        return chars.reduce(0.0) { sum, ch in
-            // Look up lowercase to match the frequency tables.
-            let low = Character(String(ch).lowercased())
-            return sum + (table[low] ?? 1.0)
-        }
-    }
-
-    private static func vowelRatio(_ chars: [Character],
-                                   script: LayoutScript) -> Double {
-        guard !chars.isEmpty else { return 0 }
-        let count: Int
-        switch script {
-        case .latin:
-            count = chars.filter { $0.isEnglishVowel }.count
-        case .cyrillic:
-            count = chars.filter { $0.isRussianVowel }.count
-        case .other:
-            return 0.30
-        }
-        return Double(count) / Double(chars.count)
-    }
-
-    private static func scriptMatchRatio(_ chars: [Character],
-                                         script: LayoutScript) -> Double {
-        guard !chars.isEmpty else { return 0 }
-        let count: Int
-        switch script {
-        case .latin:
-            count = chars.filter { $0.isLatinLetter }.count
-        case .cyrillic:
-            count = chars.filter { $0.isCyrillicLetter }.count
-        case .other:
-            return 0.50
-        }
-        return Double(count) / Double(chars.count)
-    }
-
-    // ── Spell checking ──────────────────────────────────────
-
-    /// Public helper for the token converter: does the source
-    /// language dictionary know this word?
-    static func isKnownWord(_ text: String, script: LayoutScript) -> Bool {
-        let letters = Array(text.lowercased()).filter { $0.isLetter }
-        return isValidWord(letters, script: script) == true
-    }
-
-    /// `true`/`false` when the system dictionary can judge the word,
-    /// `nil` when checking is unavailable or the word is too short.
-    private static func isValidWord(_ letters: [Character],
-                                    script: LayoutScript) -> Bool? {
-        guard letters.count >= 2 else { return nil }
-        let word = String(letters).lowercased()
-        switch script {
-        case .latin:
-            guard letters.allSatisfy({ $0.isLatinLetter }) else {
-                return false
-            }
-            return spellCheck(word, language: "en")
-        case .cyrillic:
-            guard letters.allSatisfy({ $0.isCyrillicLetter }) else {
-                return false
-            }
-            return spellCheck(word, language: "ru")
-        case .other:
-            return nil
-        }
-    }
-
-    private static func spellCheck(_ word: String,
-                                   language: String) -> Bool {
-        let key = "\(language):\(word)"
-        cacheLock.lock()
-        if let cached = spellCache[key] {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
-
-        let range = NSSpellChecker.shared.checkSpelling(
-            of: word,
-            startingAt: 0,
-            language: language,
-            wrap: false,
-            inSpellDocumentWithTag: 0,
-            wordCount: nil)
-        let result = range.location == NSNotFound
-
-        cacheLock.lock()
-        if spellCache.count >= kCacheLimit {
-            spellCache.removeAll(keepingCapacity: true)
-        }
-        spellCache[key] = result
-        cacheLock.unlock()
-        return result
-    }
-
-    /// True when the system dictionary can complete this prefix,
-    /// i.e. it may be the beginning of a valid word ("gh" → "ghost").
-    private static func hasCompletions(_ letters: [Character],
-                                       script: LayoutScript) -> Bool {
-        guard !letters.isEmpty else { return false }
-        let word = String(letters).lowercased()
-        let language: String
-        switch script {
-        case .latin:    language = "en"
-        case .cyrillic: language = "ru"
-        case .other:    return false
-        }
-
-        let key = "\(language):\(word)"
-        cacheLock.lock()
-        if let cached = completionCache[key] {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
-
-        let range = NSRange(location: 0, length: word.utf16.count)
-        let completions = NSSpellChecker.shared.completions(
-            forPartialWordRange: range,
-            in: word,
-            language: language,
-            inSpellDocumentWithTag: 0)
-        let result = !(completions?.isEmpty ?? true)
-
-        cacheLock.lock()
-        if completionCache.count >= kCacheLimit {
-            completionCache.removeAll(keepingCapacity: true)
-        }
-        completionCache[key] = result
-        cacheLock.unlock()
-        return result
-    }
-
-    private static func validText(_ value: Bool?) -> String {
-        switch value {
-        case .some(true):  return "ok"
-        case .some(false): return "bad"
-        case .none:        return "?"
-        }
-    }
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// MARK: - SwitchRecord (for undo)
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// Remembers the most recent automatic layout switch so that a
-/// double-shift gesture can undo it.
-struct SwitchRecord {
-    let previousSourceID: String
-    let newSourceID: String
-    let timestamp: Date
-}
-
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // MARK: - SalukaKeyApp
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1436,6 +458,21 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
     // ── Sub-components ───────────────────────────────────────
     let inputManager = InputSourceManager()
     let shiftTracker = ShiftTracker()
+    let wordExceptions = WordExceptionStore()
+    lazy var typingEngine: TypingEngine = {
+        let engine = TypingEngine(
+            inputManager: inputManager,
+            exceptions: wordExceptions,
+            selectLayout: { [weak self] targetID in
+                guard let self = self else { return false }
+                let switched = self.inputManager.selectByID(targetID)
+                self.updateStatusTitle()
+                return switched
+            }
+        )
+        engine.log = { InputLogger.shared.log($0) }
+        return engine
+    }()
 
     // ── Status bar ───────────────────────────────────────────
     private var statusItem: NSStatusItem!
@@ -1451,49 +488,12 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
     private var frontmostBundleID: String?
     private var excludedBundleIDs: Set<String> = []
 
-    // ── Word exceptions ──────────────────────────────────────
-    /// Whole words that must never be auto-switched, and the only
-    /// allowed correction target when the same word is typed in the
-    /// wrong layout. Stored lowercased.
-    private var wordExceptions: Set<String> = []
-    /// Manual double-Shift corrections per "source→target" pair,
-    /// used to auto-learn a word after three identical corrections.
-    private var learnedCorrectionCounts: [String: Int] = [:]
-    /// Set right after an exception word was inserted at a boundary,
-    /// so the next double-Shift can put the original word back.
-    private var pendingExceptionUndo: ExceptionUndoRecord?
-
-    private struct ExceptionUndoRecord {
-        let original: String
-        let converted: String
-        let boundary: Character
-        let sourceID: String
-        let targetID: String
-    }
-
     // ── Event tap ────────────────────────────────────────────
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     /// PID for which `AXManualAccessibility`/`AXEnhancedUserInterface`
     /// has already been enabled.
     private var axEnabledPID: pid_t = -1
-
-    // ── Word buffer for auto-switch ──────────────────────────
-    private var wordBuffer: [KeyStroke] = []
-    /// Prevent multiple auto-switches within one word.
-    private var alreadySwitchedThisWord = false
-
-    /// Punctuation typed immediately before the first letter of the
-    /// current word. A key like "," is "б" on the Russian layout; if
-    /// the whole word is later corrected, this prefix must be
-    /// corrected too (",ольшой" → "большой").
-    private var wordPrefixStrokes: [KeyStroke] = []
-
-    // ── Last typed token (for double-Shift without a selection) ──
-    /// Every character typed since the last "hard" boundary (click,
-    /// arrow key, Return, app switch…). Double-Shift uses this to pick
-    /// and convert the last word or symbol.
-    private var typedRun: [TypedChar] = []
 
     /// True after a user gesture that normally creates a text
     /// selection: mouse drag, double-click, Shift+arrows, Cmd+A.
@@ -1503,7 +503,10 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 
     // ── Undo / history ───────────────────────────────────────
     /// Last automatic (or single-shift) layout switch, for undo.
-    var lastSwitch: SwitchRecord?
+    var lastSwitch: SwitchRecord? {
+        get { typingEngine.lastSwitch }
+        set { typingEngine.lastSwitch = newValue }
+    }
 
     // ── Simulation guard ─────────────────────────────────────
     /// True while we are posting simulated key events (to avoid
@@ -1556,8 +559,10 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
         LanguageHeuristics.warmUpSpellChecker()
 
         // Load persisted exclusions before the event tap starts.
+        wordExceptions.log = { InputLogger.shared.log($0) }
         loadExcludedApps()
         loadWordExceptions()
+        syncEngineFlags()
         frontmostBundleID =
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
 
@@ -1717,6 +722,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
         autoSwitchEnabled.toggle()
         UserDefaults.standard.set(autoSwitchEnabled,
                                   forKey: "AutoSwitchEnabled")
+        syncEngineFlags()
         updateMenuStates()
     }
 
@@ -1726,12 +732,17 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
                                   forKey: "AllFunctionsDisabled")
 
         if allFunctionsDisabled {
-            clearTypedRun()
-            resetWordBuffer()
+            typingEngine.clearAll()
             selectionLikely = false
         }
+        syncEngineFlags()
         shiftTracker.reset()
         updateMenuStates()
+    }
+
+    private func syncEngineFlags() {
+        typingEngine.autoSwitchEnabled =
+            autoSwitchEnabled && !allFunctionsDisabled
     }
 
     @objc private func toggleShiftSwitch(_ sender: NSMenuItem) {
@@ -1769,10 +780,10 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 
     @objc private func showWordExceptions() {
         if wordExceptionsWindowController == nil {
-            let controller = WordExceptionsWindowController()
+            let controller = WordExceptionsWindowController(
+                store: wordExceptions)
             controller.onChange = { [weak self] in
-                self?.loadWordExceptions()
-                self?.pendingExceptionUndo = nil
+                self?.typingEngine.clearPendingExceptionUndo()
             }
             wordExceptionsWindowController = controller
         }
@@ -1784,192 +795,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 
     /// Reload the persisted word list and the auto-learn counters.
     private func loadWordExceptions() {
-        let stored = UserDefaults.standard.stringArray(
-            forKey: "WordExceptions") ?? []
-        wordExceptions = Set(stored.map { $0.lowercased() }
-            .filter { !$0.isEmpty })
-
-        if let counts = UserDefaults.standard.dictionary(
-            forKey: "WordExceptionLearning") {
-            learnedCorrectionCounts = counts.compactMapValues {
-                $0 as? Int
-            }
-        } else {
-            learnedCorrectionCounts = [:]
-        }
-    }
-
-    private func saveWordExceptions() {
-        UserDefaults.standard.set(wordExceptions.sorted(),
-                                  forKey: "WordExceptions")
-    }
-
-    private func persistLearningCounts() {
-        UserDefaults.standard.set(learnedCorrectionCounts,
-                                  forKey: "WordExceptionLearning")
-    }
-
-    /// Characters that separate a word from its neighbours: spaces,
-    /// newlines and punctuation. A word is trimmed of them before it
-    /// is stored in the learning counter or in the exception list,
-    /// so "fps " and "fps," both end up as "fps".
-    private static let wordSeparators: CharacterSet =
-        .whitespacesAndNewlines.union(.punctuationCharacters)
-
-    /// A clean, lowercased word without surrounding separators.
-    private static func cleanWord(_ text: String) -> String {
-        text.trimmingCharacters(in: wordSeparators).lowercased()
-    }
-
-    /// A word without its trailing separators. The leading edge is
-    /// kept on purpose: ",fps" is a different word than "fps".
-    private static func wordWithoutTail(_ text: String) -> String {
-        var tail = Substring(text)
-        while let last = tail.last,
-              last.isWhitespace || last.isPunctuation {
-            tail = tail.dropLast()
-        }
-        return String(tail).lowercased()
-    }
-
-    /// True when two strings describe the same token in two layouts.
-    ///
-    /// A punctuation key can be a letter in the other layout: in the
-    /// Russian layout "," is "б", so "t,frf" and "ебака" are the same
-    /// word in two layouts. A punctuation therefore has to face a
-    /// letter on the other side, and a punctuation that was kept as
-    /// punctuation in both words has to be the same character.
-    ///
-    /// A trailing separator is a boundary and not part of the word,
-    /// so "азы," and "азы" describe the same token.
-    private static func layoutsAgree(_ src: String,
-                                     _ dst: String) -> Bool {
-        let s = wordWithoutTail(src)
-        let d = wordWithoutTail(dst)
-        guard s.count == d.count else { return false }
-        for (a, b) in zip(s, d) {
-            if a.isLetter && b.isLetter { continue }
-            if a.isLetter != b.isLetter { continue }
-            if a == b { continue }
-            return false
-        }
-        return true
-    }
-
-    /// Learn a manual double-Shift correction. After three identical
-    /// corrections (`пшегиб` → `github`) the target becomes a word
-    /// exception, so it is corrected automatically from now on.
-    ///
-    /// The word is trimmed first, so a correction made after a
-    /// boundary (space, comma, dot) is learned under the same key as
-    /// the same correction made without it: "азы" and "азы," both
-    /// count towards "азы" → "fps".
-    ///
-    /// The dictionary is deliberately not consulted: three manual
-    /// double-Shifts are an explicit wish, even when the source word
-    /// is a proper word ("азы" → "fps").
-    ///
-    /// A token may contain a punctuation key that is a letter in the
-    /// other layout ("t,frf" → "ебака"). Such a token is learned as
-    /// well, and the exception word is the plain letter word of the
-    /// target.
-    private func recordManualCorrection(from source: String,
-                                        to target: String) {
-        let src = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dst = target.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // Only a single word is learned, never a phrase.
-        guard !src.contains(where: { $0.isWhitespace }),
-              !dst.contains(where: { $0.isWhitespace }) else { return }
-
-        let srcLetters = src.filter { $0.isLetter }.lowercased()
-        let dstLetters = dst.filter { $0.isLetter }.lowercased()
-
-        guard srcLetters.count >= 2, dstLetters.count >= 2,
-              srcLetters != dstLetters,
-              Self.layoutsAgree(src, dst) else { return }
-
-        let srcWord = Self.cleanWord(src)
-        let dstWord = Self.wordWithoutTail(dst)
-
-        guard !wordExceptions.contains(srcWord),
-              !wordExceptions.contains(dstWord) else { return }
-
-        let key = "\(srcWord)→\(dstWord)"
-        let count = (learnedCorrectionCounts[key] ?? 0) + 1
-        learnedCorrectionCounts[key] = count
-        persistLearningCounts()
-
-        InputLogger.shared.log(
-            "WORD-LEARN \(key) count=\(count)")
-
-        guard count >= 3 else { return }
-
-        wordExceptions.insert(dstWord)
-        saveWordExceptions()
-        learnedCorrectionCounts.removeValue(forKey: key)
-        persistLearningCounts()
-        wordExceptionsWindowController?.refresh()
-        InputLogger.shared.log("WORD-LEARN added=\(dstWord)")
-    }
-
-    /// Whole-word exception match for a finished token: translate the
-    /// entire token into every other enabled layout and return the
-    /// first exact match. Substrings never match ("базы" → ",fps"),
-    /// only the complete converted word.
-    private func wordExceptionMatch(
-        strokes: [KeyStroke],
-        currentSourceID: String
-    ) -> (targetID: String, converted: String)? {
-        guard !wordExceptions.isEmpty else { return nil }
-
-        for source in inputManager.orderedSources() {
-            let otherID = source.id
-            guard otherID != currentSourceID else { continue }
-            let candidate = correctedToken(strokes, to: otherID)
-            guard !candidate.isEmpty else { continue }
-            if wordExceptions.contains(
-                Self.wordWithoutTail(candidate)) {
-                return (otherID, candidate)
-            }
-        }
-        return nil
-    }
-
-    /// Mid-word guard for the auto-switch heuristic.
-    ///
-    /// 1. The typed word already is an exception word — never touch it.
-    /// 2. The typed word is still growing into an exception word
-    ///    ("f", "fp", "fps") — let the user finish.
-    /// 3. The word translated to another layout is still growing into
-    ///    an exception word ("а" → "f", "аз" → "fp") — let the user
-    ///    finish, so the boundary can convert the whole word.
-    private func suppressAutoSwitchForWordExceptions(
-        _ strokes: [KeyStroke]
-    ) -> Bool {
-        guard !wordExceptions.isEmpty, !strokes.isEmpty else {
-            return false
-        }
-
-        let typed = String(strokes.map { $0.character }).lowercased()
-        if wordExceptions.contains(typed) { return true }
-        if wordExceptions.contains(where: { $0.hasPrefix(typed) }) {
-            return true
-        }
-
-        let currentID = inputManager.currentSourceID() ?? ""
-        for source in inputManager.orderedSources()
-            where source.id != currentID {
-            let candidate = Self.wordWithoutTail(
-                correctedToken(strokes, to: source.id))
-            guard !candidate.isEmpty else { continue }
-            if wordExceptions.contains(where: {
-                   $0.hasPrefix(candidate)
-               }) {
-                return true
-            }
-        }
-        return false
+        wordExceptions.load()
     }
 
     private func isExcludedFrontmostApp() -> Bool {
@@ -2012,8 +838,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
         InputLogger.shared.log("APP switch -> clear token")
         frontmostBundleID =
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        clearTypedRun()
-        resetWordBuffer()
+        typingEngine.clearAll()
         selectionLikely = false
         shiftTracker.reset()
         axEnabledPID = -1
@@ -2146,8 +971,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
                 "MOUSE click count=\(clickCount) "
                 + "shift=\(extending ? 1 : 0) "
                 + "selection=\(selectionLikely ? 1 : 0)")
-            clearTypedRun()
-            resetWordBuffer()
+            typingEngine.handleHardBoundary()
             return false
         case .leftMouseDragged:
             // Dragging is how a selection is made with the mouse.
@@ -2156,8 +980,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
         case .rightMouseDown, .otherMouseDown:
             InputLogger.shared.log("MOUSE click -> clear token")
             selectionLikely = false
-            clearTypedRun()
-            resetWordBuffer()
+            typingEngine.handleHardBoundary()
             return false
         default:
             return false
@@ -2254,8 +1077,8 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
                                    flags: flags,
                                    eventChar: eventChar)
 
-        let token = String(typedRun.map { $0.character })
-        let word = String(wordBuffer.map { $0.character })
+        let token = String(typingEngine.typedRun.map { $0.character })
+        let word = String(typingEngine.wordBuffer.map { $0.character })
         InputLogger.shared.log(
             "KEY kc=\(keyCode) char=\(eventChar.map(debugChar) ?? "-")"
             + " mapped=\(ch.map(debugChar) ?? "-")"
@@ -2304,28 +1127,22 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
         // last" is no longer reliable.
         if flags.contains(.maskCommand) || flags.contains(.maskControl) {
             InputLogger.shared.log("KEY cmd/ctrl -> clear token")
-            clearTypedRun()
-            resetWordBuffer()
+            typingEngine.handleHardBoundary()
             return false
         }
 
         switch keyCode {
         case kVK_Delete:
-            // Plain Backspace removes one remembered character.
-            // Option+Backspace deletes a whole word, so we can no
-            // longer know how much is left — forget the run.
-            if flags.contains(.maskAlternate) {
-                clearTypedRun()
-                InputLogger.shared.log(
-                    "BACKSPACE option -> clear token")
-            } else if !typedRun.isEmpty {
-                typedRun.removeLast()
+            let opt = flags.contains(.maskAlternate)
+            typingEngine.handleBackspace(optionPressed: opt)
+            if opt {
+                InputLogger.shared.log("BACKSPACE option -> clear token")
+            } else {
                 InputLogger.shared.log(
                     "BACKSPACE -> token="
                     + String(reflecting: String(
-                        typedRun.map { $0.character })))
+                        typingEngine.typedRun.map { $0.character })))
             }
-            resetWordBuffer()
             return false
         case kVK_ForwardDelete,
              kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
@@ -2333,87 +1150,36 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
              kVK_Return, kVK_KeypadEnter, kVK_Tab, kVK_Escape:
             InputLogger.shared.log(
                 "BOUNDARY kc=\(keyCode) -> clear token")
-            clearTypedRun()
-            resetWordBuffer()
+            typingEngine.handleHardBoundary()
             return false
         default:
             break
         }
 
-        guard let ch = ch else { return false }
+        guard let ch = ch, let curID = inputManager.currentSourceID() else {
+            return false
+        }
         let shifted = flags.contains(.maskShift)
+        let uppercase = ch.isLetter ? ch.isUppercase : shifted
 
-        // A letter belongs to the current word.
-        if ch.isLetter {
-            // Remember what was typed, for double-Shift conversion.
-            noteTypedCharacter(ch, keyCode: keyCode, shifted: shifted)
-            wordBuffer.append(KeyStroke(keyCode: keyCode,
-                                        character: ch,
-                                        shifted: shifted))
-            // Run auto-switch heuristic. If it corrected the word,
-            // the current key was swallowed and is already included
-            // in the injected text.
-            if !alreadySwitchedThisWord && checkAutoSwitch() {
-                return true
-            }
+        let action = typingEngine.handleKey(
+            keyCode: keyCode,
+            character: ch,
+            shifted: shifted,
+            uppercase: uppercase,
+            currentSourceID: curID
+        )
+
+        switch action {
+        case .passThrough:
             return false
-        }
-
-        // Punctuation that is a letter in another layout belongs to
-        // the token: ",ольшой" (leading), "nt,z" → "тебя" (internal),
-        // or "привет," (trailing). The conversion helper decides
-        // later whether to transliterate it.
-        if !ch.isWhitespace && isPossibleLetterKey(keyCode,
-                                                  shifted: shifted) {
-            noteTypedCharacter(ch, keyCode: keyCode, shifted: shifted)
-            if wordBuffer.isEmpty {
-                if wordPrefixStrokes.isEmpty {
-                    wordPrefixStrokes.append(
-                        KeyStroke(keyCode: keyCode,
-                                  character: ch,
-                                  shifted: shifted))
-                } else {
-                    resetWordBuffer()
-                }
-            } else {
-                wordBuffer.append(KeyStroke(keyCode: keyCode,
-                                            character: ch,
-                                            shifted: shifted))
+        case .replace(let deleteCount, let insertText, _):
+            if deleteCount > 0 {
+                KeySimulator.simulateBackspace(count: deleteCount)
             }
-            return false
+            KeySimulator.typeUnicode(insertText)
+            return true
         }
-
-        // A real boundary: whitespace or a symbol that is never a
-        // letter on any enabled layout.
-        if !wordBuffer.isEmpty && !alreadySwitchedThisWord {
-            if finalizeWordAtBoundary(boundary: ch,
-                                      keyCode: keyCode,
-                                      shifted: shifted) {
-                // The original boundary event is consumed; the
-                // corrected word and the boundary character were
-                // injected together.
-                return true
-            }
-        }
-
-        // Remember the boundary/symbol for double-Shift and history.
-        noteTypedCharacter(ch, keyCode: keyCode, shifted: shifted)
-        resetWordBuffer()
-        return false
-    }
-
-    /// True when this physical key produces a letter in at least one
-    /// enabled layout. Used to keep a leading "," / ";" / "[" around
-    /// so it can be corrected into "б" / "ж" / "х" together with the
-    /// word that follows it.
-    private func isPossibleLetterKey(_ keyCode: UInt16,
-                                     shifted: Bool) -> Bool {
-        for map in inputManager.maps.values {
-            let ch = shifted ? map.shifted[keyCode]
-                             : map.unshifted[keyCode]
-            if ch?.isLetter == true { return true }
-        }
-        return false
     }
 
     private func debugChar(_ ch: Character) -> String {
@@ -2433,13 +1199,8 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
         InputLogger.shared.log(
             "SINGLE-SHIFT \(prevID ?? "?") -> \(newID ?? "?")")
 
-        if let p = prevID, let n = newID {
-            lastSwitch = SwitchRecord(previousSourceID: p,
-                                      newSourceID: n,
-                                      timestamp: Date())
-        }
+        typingEngine.noteSingleShift(from: prevID, to: newID)
         updateStatusTitle()
-        resetWordBuffer()
     }
 
     // ══════════════════════════════════════════════════════════
@@ -2476,18 +1237,24 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 
         InputLogger.shared.log(
             "DBL start token="
-            + String(reflecting: String(typedRun.map { $0.character }))
+            + String(reflecting: String(
+                typingEngine.typedRun.map { $0.character }))
             + " fallback=\(fallbackSourceID ?? "?")"
             + " selectionGesture=\(hadSelectionGesture ? 1 : 0)")
 
         // ── 0. Undo a word-exception correction.
-        // The word just appeared in the document and the exception
-        // list put it there. An immediate double-Shift must restore
-        // the original word instead of transliterating it again.
-        if !hadSelectionGesture {
-            if restoreExceptionConversion() { return }
+        if !hadSelectionGesture,
+           typingEngine.pendingExceptionUndo != nil,
+           let result = typingEngine.doubleShiftLastToken(
+               fallbackSourceID: fallbackSourceID),
+           result.isExceptionUndo {
+            applyDoubleShiftTokenResult(result)
+            InputLogger.shared.log(
+                "WORD-EXCEPTION undo token="
+                + String(reflecting: result.insertText))
+            return
         }
-        pendingExceptionUndo = nil
+        typingEngine.clearPendingExceptionUndo()
 
         // ── 1. Accessibility can read the selection.
         if let selectedText = selectedTextViaAX() {
@@ -2516,52 +1283,6 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 
         // ── 3. No selection: last typed token, no clipboard.
         continueWithToken(fallbackSourceID: fallbackSourceID)
-    }
-
-    /// Put the word back exactly as it was typed before the exception
-    /// list converted it. Only fires when the caret is still right
-    /// after the converted word and its boundary character.
-    private func restoreExceptionConversion() -> Bool {
-        guard let undo = pendingExceptionUndo else { return false }
-
-        let suffix = Array(undo.converted) + [undo.boundary]
-        guard typedRun.count >= suffix.count else {
-            pendingExceptionUndo = nil
-            return false
-        }
-        let tail = typedRun.suffix(suffix.count)
-        guard String(tail.map { $0.character }) == String(suffix) else {
-            pendingExceptionUndo = nil
-            return false
-        }
-
-        let restored = undo.original + String(undo.boundary)
-        KeySimulator.simulateBackspace(count: suffix.count)
-        inputManager.selectByID(undo.sourceID)
-        updateStatusTitle()
-        KeySimulator.typeUnicode(restored)
-
-        let replacement = restored.map {
-            TypedChar(character: $0,
-                      sourceID: undo.sourceID,
-                      keyCode: 0,
-                      shifted: false)
-        }
-        typedRun.removeLast(suffix.count)
-        typedRun.append(contentsOf: replacement)
-
-        lastSwitch = SwitchRecord(previousSourceID: undo.targetID,
-                                  newSourceID: undo.sourceID,
-                                  timestamp: Date())
-        pendingExceptionUndo = nil
-        selectionLikely = false
-        resetWordBuffer()
-
-        InputLogger.shared.log(
-            "WORD-EXCEPTION undo token="
-            + String(reflecting: restored))
-        endSimulation(after: 0.10)
-        return true
     }
 
     /// Copy the current selection with ⌘C, then convert it.
@@ -2630,7 +1351,9 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
             + "text=\(String(reflecting: text)) "
             + "converted=\(String(reflecting: converted))")
 
-        recordManualCorrection(from: text, to: converted)
+        if wordExceptions.recordManualCorrection(from: text, to: converted) {
+            wordExceptionsWindowController?.refresh()
+        }
 
         // Preferred path: direct Accessibility replacement. It never
         // touches NSPasteboard and can keep the text selected.
@@ -2640,7 +1363,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
                 "DBL replaced selection via AX "
                 + "selectionKept=\(result.selectionKept ? 1 : 0)")
             applyConvertedLayout(pair)
-            setTypedRun(converted, sourceID: pair.dst)
+            typingEngine.setTypedRun(converted, sourceID: pair.dst)
             selectionLikely = result.selectionKept
             if let savedPB { PasteboardHelper.restore(savedPB) }
             endSimulation(after: 0.10)
@@ -2666,7 +1389,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 
         // A paste collapses the selection. Remember the pasted text
         // so the next double-Shift can still cycle it.
-        setTypedRun(converted, sourceID: pair.dst)
+        typingEngine.setTypedRun(converted, sourceID: pair.dst)
         selectionLikely = false
         schedulePasteboardRestore(savedPB)
         endSimulation(after: 0.10)
@@ -2675,83 +1398,43 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
     /// The last-token path. It never touches the clipboard:
     /// Backspace the old token, type the new one as Unicode.
     private func continueWithToken(fallbackSourceID: String?) {
-        guard let range = lastTokenRange() else {
+        guard let result = typingEngine.doubleShiftLastToken(
+            fallbackSourceID: fallbackSourceID
+        ) else {
             InputLogger.shared.log("DBL no selection, no token")
             revertLayoutSwitch()
             return
         }
 
-        let token = Array(typedRun[range])
-        guard !token.isEmpty else {
-            revertLayoutSwitch()
-            return
-        }
-        let tokenText = String(token.map { $0.character })
-        let tokenSourceID = token.last?.sourceID ?? fallbackSourceID
-
         InputLogger.shared.log(
-            "DBL token range=\(range.lowerBound)..<\(range.upperBound)"
-            + " text=\(String(reflecting: tokenText))"
-            + " source=\(tokenSourceID ?? "?")")
+            "DBL token-convert \(result.srcID) -> \(result.dstID) "
+            + "text=\(String(reflecting: result.originalText)) "
+            + "converted=\(String(reflecting: result.convertedText))")
 
-        convertLastToken(tokenText,
-                         range: range,
-                         preferredSourceID: tokenSourceID)
+        applyDoubleShiftTokenResult(result)
     }
 
-    private func convertLastToken(
-        _ token: String,
-        range: Range<Int>,
-        preferredSourceID: String?
+    private func applyDoubleShiftTokenResult(
+        _ result: TypingEngine.DoubleShiftTokenResult
     ) {
-        guard let pair = inputManager.conversionPair(
-            for: token,
-            preferredSourceID: preferredSourceID
-        ) else {
-            InputLogger.shared.log(
-                "DBL no conversion pair for "
-                + String(reflecting: token))
-            revertLayoutSwitch()
-            return
-        }
+        applyConvertedLayout((result.srcID, result.dstID))
 
-        let converted = inputManager.convertText(token,
-                                                 from: pair.src,
-                                                 to: pair.dst)
-        InputLogger.shared.log(
-            "DBL token-convert \(pair.src) -> \(pair.dst) "
-            + "text=\(String(reflecting: token)) "
-            + "converted=\(String(reflecting: converted))")
-
-        // Counts towards the auto-learn counter whether the word was
-        // finished with a boundary or not.
-        recordManualCorrection(from: token, to: converted)
-
-        applyConvertedLayout(pair)
-
-        // The caret is after the token and any trailing spaces.
-        // Move left over the spaces, Backspace the token, type the
-        // converted text, then restore the caret after the spaces.
-        let trailing = typedRun.count - range.upperBound
-        for _ in 0..<trailing {
+        for _ in 0..<result.trailingSpaces {
             KeySimulator.tap(keyCode: kVK_LeftArrow)
         }
-        KeySimulator.simulateBackspace(count: token.count)
-        KeySimulator.typeUnicode(converted)
-        for _ in 0..<trailing {
+        KeySimulator.simulateBackspace(count: result.deleteCount)
+        KeySimulator.typeUnicode(result.insertText)
+        for _ in 0..<result.trailingSpaces {
             KeySimulator.tap(keyCode: kVK_RightArrow)
         }
 
-        let replacement = converted.map {
-            TypedChar(character: $0,
-                      sourceID: pair.dst,
-                      keyCode: 0,
-                      shifted: false)
+        if result.addedAutoException {
+            wordExceptionsWindowController?.refresh()
         }
-        typedRun.replaceSubrange(range, with: replacement)
+        selectionLikely = false
 
         InputLogger.shared.log(
-            "DBL token-retype \(String(reflecting: converted))")
+            "DBL token-retype \(String(reflecting: result.insertText))")
         endSimulation(after: 0.10)
     }
 
@@ -2774,15 +1457,6 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
             updateStatusTitle()
         }
         endSimulation(after: 0.02)
-    }
-
-    private func setTypedRun(_ text: String, sourceID: String?) {
-        typedRun = text.map {
-            TypedChar(character: $0,
-                      sourceID: sourceID,
-                      keyCode: 0,
-                      shifted: false)
-        }
     }
 
     /// The system-wide focused UI element, if Accessibility can
@@ -3028,386 +1702,6 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
             PasteboardHelper.restore(snapshot)
         }
     }
-
-    // ══════════════════════════════════════════════════════════
-    // MARK: Auto-switch while typing
-    // ══════════════════════════════════════════════════════════
-
-    private func checkAutoSwitch() -> Bool {
-        guard autoSwitchEnabled,
-              !allFunctionsDisabled,
-              let curID = inputManager.currentSourceID() else {
-            return false
-        }
-
-        let strokes = wordPrefixStrokes + wordBuffer
-        if suppressAutoSwitchForWordExceptions(strokes) {
-            return false
-        }
-
-        guard let decision = LanguageHeuristics.suggestedLayout(
-            buffer: wordPrefixStrokes + wordBuffer,
-            currentSourceID: curID,
-            mgr: inputManager
-        ) else { return false }
-
-        InputLogger.shared.log(decision.trace)
-
-        guard let targetID = decision.targetID,
-              targetID != curID else { return false }
-
-        return applyAutoSwitch(to: targetID)
-    }
-
-    /// Replace the current word synchronously.
-    ///
-    /// Called from inside the event-tap callback, after the current
-    /// letter was appended to `wordBuffer` but **before** the current
-    /// key event reaches the app. The previous letters are in the
-    /// document; the current one is not. We delete the previous
-    /// letters, then insert the whole corrected word as Unicode. The
-    /// current key event is swallowed by returning `true`, so no
-    /// character is doubled and no other key can slip into the middle
-    /// of the correction.
-    private func applyAutoSwitch(to targetID: String) -> Bool {
-        guard let curID = inputManager.currentSourceID(),
-              curID != targetID else { return false }
-
-        // The prefix may include a leading punctuation key that is a
-        // letter in the other layout (",ольшой" → "большой"). The
-        // word buffer itself may contain internal punctuation keys
-        // ("nt,z" → "тебя").
-        let strokes = wordPrefixStrokes + wordBuffer
-        guard !strokes.isEmpty else { return false }
-
-        let correctedText = correctedToken(strokes, to: targetID)
-        guard !correctedText.isEmpty else { return false }
-
-        InputLogger.shared.log(
-            "AUTO-SWITCH \(curID) -> \(targetID) token="
-            + String(reflecting: String(strokes.map { $0.character }))
-            + " corrected=\(String(reflecting: correctedText))")
-
-        let switched = inputManager.selectByID(targetID)
-        updateStatusTitle()
-        guard switched else {
-            // Leave the word alone; the boundary check can still fix
-            // it when the word is finished.
-            InputLogger.shared.log(
-                "AUTO-SWITCH-FAILED \(curID) -> \(targetID)")
-            return false
-        }
-
-        // Remember the switch so double-Shift can undo it.
-        lastSwitch = SwitchRecord(previousSourceID: curID,
-                                  newSourceID: targetID,
-                                  timestamp: Date())
-        alreadySwitchedThisWord = true
-
-        // The current letter has not reached the app yet.
-        let deleteCount = strokes.count - 1
-        if deleteCount > 0 {
-            KeySimulator.simulateBackspace(count: deleteCount)
-        }
-        KeySimulator.typeUnicode(correctedText)
-
-        // Update the letter buffer with the corrected characters.
-        // The current token ends in a letter, so every punctuation
-        // inside it is leading or internal and becomes a letter.
-        wordBuffer = wordBuffer.compactMap { s in
-            guard let ch = targetCharacter(for: s, in: targetID)
-            else { return nil }
-            return KeyStroke(keyCode: s.keyCode,
-                             character: ch,
-                             shifted: s.shifted,
-                             uppercase: ch.isUppercase)
-        }
-
-        // Keep the typed-token history in sync. It already contains
-        // the current letter, which the document did not receive.
-        if typedRun.count >= strokes.count {
-            let tail = typedRun.suffix(strokes.count)
-            let tailText = String(tail.map { $0.character })
-            let expected = String(strokes.map { $0.character })
-
-            if tailText == expected {
-                let replacement = zip(strokes, correctedText).map {
-                    pair -> TypedChar in
-                    let (s, ch) = pair
-                    return TypedChar(character: ch,
-                                     sourceID: targetID,
-                                     keyCode: s.keyCode,
-                                     shifted: s.shifted)
-                }
-                typedRun.removeLast(strokes.count)
-                typedRun.append(contentsOf: replacement)
-            } else {
-                clearTypedRun()
-            }
-        }
-
-        InputLogger.shared.log(
-            "AUTO-RETYPE token=\(String(reflecting: correctedText))")
-
-        // Swallow the current key: the corrected word already
-        // includes it.
-        return true
-    }
-
-    /// Convert a token by physical key position.
-    ///
-    /// Letters always transliterate. A punctuation key that is a
-    /// letter in the target layout also transliterates when it is
-    /// leading or internal; trailing punctuation is kept
-    /// (`ghbdtn,` → `привет,`, while `nt,z` → `тебя`).
-    private func correctedToken(_ strokes: [KeyStroke],
-                                to targetID: String) -> String {
-        let lastLetterIndex = strokes.lastIndex {
-            $0.character.isLetter
-        }
-        var out = ""
-        for (index, stroke) in strokes.enumerated() {
-            if stroke.character.isLetter {
-                out.append(targetCharacter(for: stroke, in: targetID)
-                    ?? stroke.character)
-                continue
-            }
-            if let last = lastLetterIndex, index > last {
-                // Trailing punctuation stays punctuation.
-                out.append(stroke.character)
-                continue
-            }
-            let mapped = targetCharacter(for: stroke, in: targetID)
-            if let mapped, mapped.isLetter {
-                out.append(mapped)
-            } else {
-                out.append(stroke.character)
-            }
-        }
-        return out
-    }
-
-    /// Map a stroke into `targetID`, preserving the produced case.
-    ///
-    /// `shifted` is the physical Shift state; `uppercase` is the case
-    /// the user actually saw, which Caps Lock can flip independently.
-    /// For a punctuation key that becomes a letter ("," → "б",
-    /// ":" → "Ж"), the Shift state decides the case.
-    private func targetCharacter(for stroke: KeyStroke,
-                                 in targetID: String) -> Character? {
-        guard let base = inputManager.character(
-            forKeyCode: stroke.keyCode,
-            shifted: stroke.shifted,
-            inSourceID: targetID) else { return nil }
-        guard base.isLetter else { return base }
-        let text = String(base)
-        let cased = stroke.uppercase ? text.uppercased()
-                                     : text.lowercased()
-        return cased.first ?? base
-    }
-
-    /// Whole-word check on space/punctuation.
-    ///
-    /// The boundary key has not been delivered to the app yet (the
-    /// active event tap runs before it). If the finished word is a
-    /// misspelling in the current language and a real word in another
-    /// layout, we swallow the boundary, delete the word, and inject
-    /// the corrected word plus the boundary character as Unicode.
-    private func finalizeWordAtBoundary(boundary: Character,
-                                        keyCode: UInt16,
-                                        shifted: Bool) -> Bool {
-        guard autoSwitchEnabled,
-              !allFunctionsDisabled,
-              let curID = inputManager.currentSourceID() else {
-            return false
-        }
-        let strokes = wordPrefixStrokes + wordBuffer
-        guard !strokes.isEmpty else { return false }
-
-        // The document must still contain exactly the token we think
-        // it contains; otherwise a click/autocorrect moved the caret.
-        guard typedRun.count >= strokes.count else { return false }
-        let tail = typedRun.suffix(strokes.count)
-        let expected = String(strokes.map { $0.character })
-        guard String(tail.map { $0.character }) == expected else {
-            InputLogger.shared.log("BOUNDARY skip: token history mismatch")
-            return false
-        }
-
-        // ── Word exceptions ─────────────────────────────────
-        // Rule 1: the finished word is exactly a protected word.
-        // Leave it as typed, even if the heuristics want to switch.
-        if wordExceptions.contains(expected.lowercased()) {
-            InputLogger.shared.log(
-                "WORD-EXCEPTION keep=" + String(reflecting: expected))
-            return false
-        }
-
-        // Rule 2: the whole word, translated to another layout, is
-        // a protected word. Only an exact whole-word match counts:
-        // "азы" → "fps", while "базы" → ",fps" does not match.
-        if let match = wordExceptionMatch(strokes: strokes,
-                                          currentSourceID: curID) {
-            InputLogger.shared.log(
-                "WORD-EXCEPTION convert="
-                + String(reflecting: expected)
-                + " -> " + String(reflecting: match.converted)
-                + " target=\(match.targetID)")
-            return replaceWordAtBoundary(
-                strokes: strokes,
-                boundary: boundary,
-                keyCode: keyCode,
-                shifted: shifted,
-                currentSourceID: curID,
-                targetID: match.targetID,
-                corrected: match.converted,
-                exceptionOriginal: expected)
-        }
-
-        guard let decision = LanguageHeuristics.suggestedLayout(
-            buffer: strokes,
-            currentSourceID: curID,
-            mgr: inputManager,
-            atBoundary: true
-        ) else { return false }
-
-        InputLogger.shared.log(decision.trace)
-
-        guard let targetID = decision.targetID, targetID != curID else {
-            return false
-        }
-
-        let corrected = correctedToken(strokes, to: targetID)
-        guard !corrected.isEmpty else { return false }
-
-        InputLogger.shared.log(
-            "BOUNDARY-SWITCH \(curID) -> \(targetID) token="
-            + String(reflecting: expected)
-            + " corrected=\(String(reflecting: corrected))"
-            + " boundary=\(String(reflecting: String(boundary)))")
-
-        return replaceWordAtBoundary(
-            strokes: strokes,
-            boundary: boundary,
-            keyCode: keyCode,
-            shifted: shifted,
-            currentSourceID: curID,
-            targetID: targetID,
-            corrected: corrected,
-            exceptionOriginal: nil)
-    }
-
-    /// Replace a finished token at a boundary. Used by the heuristic
-    /// and by the word-exception path, so both behave identically.
-    ///
-    /// When `exceptionOriginal` is set, the replacement is remembered
-    /// so an immediate double-Shift can restore the original word.
-    private func replaceWordAtBoundary(
-        strokes: [KeyStroke],
-        boundary: Character,
-        keyCode: UInt16,
-        shifted: Bool,
-        currentSourceID: String,
-        targetID: String,
-        corrected: String,
-        exceptionOriginal: String?
-    ) -> Bool {
-        lastSwitch = SwitchRecord(previousSourceID: currentSourceID,
-                                  newSourceID: targetID,
-                                  timestamp: Date())
-
-        let switched = inputManager.selectByID(targetID)
-        updateStatusTitle()
-        if !switched {
-            InputLogger.shared.log(
-                "BOUNDARY-SWITCH-FAILED \(currentSourceID) -> \(targetID)")
-        }
-
-        // The boundary event is consumed, so the caret is still right
-        // after the last letter of the token.
-        KeySimulator.simulateBackspace(count: strokes.count)
-        KeySimulator.typeUnicode(corrected + String(boundary))
-
-        // Replace the token in the history. Trailing punctuation was
-        // kept by `correctedToken`, internal/leading letter-keys were
-        // transliterated.
-        let replacement = zip(strokes, corrected).map {
-            pair -> TypedChar in
-            let (s, ch) = pair
-            return TypedChar(character: ch,
-                             sourceID: targetID,
-                             keyCode: s.keyCode,
-                             shifted: s.shifted)
-        }
-        typedRun.removeLast(strokes.count)
-        typedRun.append(contentsOf: replacement)
-        typedRun.append(TypedChar(character: boundary,
-                                  sourceID: targetID,
-                                  keyCode: keyCode,
-                                  shifted: shifted))
-
-        if let original = exceptionOriginal {
-            pendingExceptionUndo = ExceptionUndoRecord(
-                original: original,
-                converted: corrected,
-                boundary: boundary,
-                sourceID: currentSourceID,
-                targetID: targetID)
-        } else {
-            pendingExceptionUndo = nil
-        }
-
-        InputLogger.shared.log(
-            "BOUNDARY-RETYPE token="
-            + String(reflecting: corrected + String(boundary)))
-
-        resetWordBuffer()
-        return true
-    }
-
-    private func resetWordBuffer() {
-        wordBuffer.removeAll()
-        wordPrefixStrokes.removeAll()
-        alreadySwitchedThisWord = false
-    }
-
-    // ── Last typed token helpers ─────────────────────────────
-
-    private func noteTypedCharacter(_ ch: Character,
-                                    keyCode: UInt16,
-                                    shifted: Bool) {
-        typedRun.append(TypedChar(
-            character: ch,
-            sourceID: inputManager.currentSourceID(),
-            keyCode: keyCode,
-            shifted: shifted))
-
-        // Keep the history bounded.
-        if typedRun.count > 128 {
-            typedRun.removeFirst(typedRun.count - 128)
-        }
-    }
-
-    private func clearTypedRun() {
-        typedRun.removeAll()
-        pendingExceptionUndo = nil
-    }
-
-    /// The last contiguous non-whitespace run in `typedRun`.
-    /// Trailing spaces are skipped, so "привет " still yields "привет".
-    private func lastTokenRange() -> Range<Int>? {
-        var end = typedRun.count
-        while end > 0 && typedRun[end - 1].character.isWhitespace {
-            end -= 1
-        }
-        guard end > 0 else { return nil }
-
-        var start = end
-        while start > 0 && !typedRun[start - 1].character.isWhitespace {
-            start -= 1
-        }
-        return start..<end
-    }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -3415,7 +1709,7 @@ final class SalukaKeyApp: NSObject, NSApplicationDelegate {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 /// Compact native About window: app icon, name, version, and a button
-/// that opens the GitHub releases page.
+/// that opens the GitHub repository page.
 final class AboutWindowController: NSWindowController {
 
     init() {
@@ -3488,7 +1782,7 @@ final class AboutWindowController: NSWindowController {
         let shortVersion =
             Bundle.main.object(
                 forInfoDictionaryKey: "CFBundleShortVersionString"
-            ) as? String ?? "1.2.0"
+            ) as? String ?? "1.2.1"
         let version = NSTextField(labelWithString: "v\(shortVersion)")
         version.font = .systemFont(ofSize: 12)
         version.textColor = .secondaryLabelColor
@@ -3505,13 +1799,13 @@ final class AboutWindowController: NSWindowController {
         stack.addArrangedSubview(subtitle)
         stack.setCustomSpacing(16, after: subtitle)
 
-        let updates = NSButton(
-            title: "Check GitHub for Updates...",
+        let githubButton = NSButton(
+            title: "Open on GitHub...",
             target: self,
-            action: #selector(checkForUpdates))
-        updates.bezelStyle = .rounded
-        updates.controlSize = .regular
-        stack.addArrangedSubview(updates)
+            action: #selector(openGitHub))
+        githubButton.bezelStyle = .rounded
+        githubButton.controlSize = .regular
+        stack.addArrangedSubview(githubButton)
 
         let copyright = NSTextField(labelWithString: "© 2026 SalukaKey")
         copyright.font = .systemFont(ofSize: 10)
@@ -3520,8 +1814,8 @@ final class AboutWindowController: NSWindowController {
         stack.addArrangedSubview(copyright)
     }
 
-    @objc private func checkForUpdates() {
-        NSWorkspace.shared.open(kGitHubReleasesURL)
+    @objc private func openGitHub() {
+        NSWorkspace.shared.open(kGitHubRepoURL)
     }
 }
 
@@ -3835,16 +2129,22 @@ final class WordExceptionsWindowController: NSWindowController,
     /// Called after the persisted list changes.
     var onChange: (() -> Void)?
 
+    private let store: WordExceptionStore
     private let table = NSTableView()
     private let scrollView = NSScrollView()
+    private let summaryLabel = NSTextField(labelWithString: "")
     private let removeButton = NSButton()
+    private let clearAutoButton = NSButton()
+    private let clearAllButton = NSButton()
     private var words: [String] = []
 
-    private static let wordsKey = "WordExceptions"
+    private static let wordColumnID = NSUserInterfaceItemIdentifier("word")
+    private static let sourceColumnID = NSUserInterfaceItemIdentifier("source")
 
-    init() {
+    init(store: WordExceptionStore) {
+        self.store = store
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 390),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 410),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false)
@@ -3883,17 +2183,27 @@ final class WordExceptionsWindowController: NSWindowController,
         subtitle.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(subtitle)
 
-        let column = NSTableColumn(
-            identifier: NSUserInterfaceItemIdentifier("word"))
-        column.title = "Слово"
-        column.width = 500
-        table.addTableColumn(column)
+        summaryLabel.font = .systemFont(ofSize: 11)
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(summaryLabel)
+
+        let wordColumn = NSTableColumn(identifier: Self.wordColumnID)
+        wordColumn.title = "Слово"
+        wordColumn.width = 380
+        table.addTableColumn(wordColumn)
+
+        let sourceColumn = NSTableColumn(identifier: Self.sourceColumnID)
+        sourceColumn.title = "Источник"
+        sourceColumn.width = 140
+        table.addTableColumn(sourceColumn)
+
         table.headerView = NSTableHeaderView()
         table.delegate = self
         table.dataSource = self
         table.rowHeight = 28
         table.usesAlternatingRowBackgroundColors = true
-        table.allowsMultipleSelection = false
+        table.allowsMultipleSelection = true
         table.allowsEmptySelection = true
         table.translatesAutoresizingMaskIntoConstraints = false
 
@@ -3915,12 +2225,29 @@ final class WordExceptionsWindowController: NSWindowController,
 
         removeButton.title = "−"
         removeButton.target = self
-        removeButton.action = #selector(removeSelectedWord)
+        removeButton.action = #selector(removeSelectedWords)
         removeButton.bezelStyle = .texturedRounded
-        removeButton.toolTip = "Убрать выбранное слово"
+        removeButton.toolTip = "Убрать выбранные слова"
         removeButton.isEnabled = false
         removeButton.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(removeButton)
+
+        clearAutoButton.title = "Очистить авто"
+        clearAutoButton.target = self
+        clearAutoButton.action = #selector(clearAutoExceptions)
+        clearAutoButton.bezelStyle = .rounded
+        clearAutoButton.toolTip =
+            "Удалить автодобавленные слова и сбросить счётчики обучения"
+        clearAutoButton.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(clearAutoButton)
+
+        clearAllButton.title = "Очистить всё"
+        clearAllButton.target = self
+        clearAllButton.action = #selector(clearAllExceptions)
+        clearAllButton.bezelStyle = .rounded
+        clearAllButton.toolTip = "Удалить все слова-исключения и счётчики"
+        clearAllButton.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(clearAllButton)
 
         let doneButton = NSButton(
             title: "Готово",
@@ -3937,6 +2264,11 @@ final class WordExceptionsWindowController: NSWindowController,
             title.topAnchor.constraint(
                 equalTo: content.topAnchor, constant: 18),
 
+            summaryLabel.trailingAnchor.constraint(
+                equalTo: content.trailingAnchor, constant: -20),
+            summaryLabel.centerYAnchor.constraint(
+                equalTo: title.centerYAnchor),
+
             subtitle.leadingAnchor.constraint(
                 equalTo: content.leadingAnchor, constant: 20),
             subtitle.trailingAnchor.constraint(
@@ -3950,7 +2282,7 @@ final class WordExceptionsWindowController: NSWindowController,
                 equalTo: content.trailingAnchor, constant: -20),
             scrollView.topAnchor.constraint(
                 equalTo: subtitle.bottomAnchor, constant: 14),
-            scrollView.heightAnchor.constraint(equalToConstant: 235),
+            scrollView.heightAnchor.constraint(equalToConstant: 255),
 
             addButton.leadingAnchor.constraint(
                 equalTo: content.leadingAnchor, constant: 20),
@@ -3966,6 +2298,16 @@ final class WordExceptionsWindowController: NSWindowController,
             removeButton.widthAnchor.constraint(equalToConstant: 34),
             removeButton.heightAnchor.constraint(equalToConstant: 26),
 
+            clearAutoButton.leadingAnchor.constraint(
+                equalTo: removeButton.trailingAnchor, constant: 16),
+            clearAutoButton.centerYAnchor.constraint(
+                equalTo: addButton.centerYAnchor),
+
+            clearAllButton.leadingAnchor.constraint(
+                equalTo: clearAutoButton.trailingAnchor, constant: 8),
+            clearAllButton.centerYAnchor.constraint(
+                equalTo: addButton.centerYAnchor),
+
             doneButton.trailingAnchor.constraint(
                 equalTo: content.trailingAnchor, constant: -20),
             doneButton.centerYAnchor.constraint(
@@ -3976,22 +2318,13 @@ final class WordExceptionsWindowController: NSWindowController,
     // ── Data ────────────────────────────────────────────────
 
     func refresh() {
-        let stored = UserDefaults.standard.stringArray(
-            forKey: Self.wordsKey) ?? []
-        words = Set(stored.map { $0.lowercased() })
-            .filter { !$0.isEmpty }
-            .sorted {
-                $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
-            }
+        words = store.sortedWords
         table.reloadData()
+        summaryLabel.stringValue =
+            "Всего: \(words.count) (авто: \(store.autoCount))"
         removeButton.isEnabled = false
-    }
-
-    private func save(_ newWords: Set<String>) {
-        UserDefaults.standard.set(newWords.sorted(),
-                                  forKey: Self.wordsKey)
-        refresh()
-        onChange?()
+        clearAutoButton.isEnabled = store.hasAutoOrLearningData
+        clearAllButton.isEnabled = !words.isEmpty || store.hasAutoOrLearningData
     }
 
     // ── Actions ─────────────────────────────────────────────
@@ -4033,26 +2366,51 @@ final class WordExceptionsWindowController: NSWindowController,
     }
 
     private func insertWord(_ raw: String) {
-        let word = raw.trimmingCharacters(
-            in: .whitespacesAndNewlines).lowercased()
-        guard !word.isEmpty else { return }
-        guard !word.contains(where: { $0.isWhitespace }) else {
-            NSSound.beep()
+        guard store.addManual(raw) else {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains(where: { $0.isWhitespace }) {
+                NSSound.beep()
+            }
             return
         }
-        var stored = Set(UserDefaults.standard.stringArray(
-            forKey: Self.wordsKey) ?? [])
-        stored.insert(word)
-        save(stored)
+        refresh()
+        onChange?()
     }
 
-    @objc private func removeSelectedWord() {
-        let row = table.selectedRow
-        guard row >= 0, row < words.count else { return }
-        var stored = Set(UserDefaults.standard.stringArray(
-            forKey: Self.wordsKey) ?? [])
-        stored.remove(words[row])
-        save(stored)
+    @objc private func removeSelectedWords() {
+        let rows = table.selectedRowIndexes
+        guard !rows.isEmpty else { return }
+        let selected = rows.compactMap { idx in
+            (idx >= 0 && idx < words.count) ? words[idx] : nil
+        }
+        store.remove(words: selected)
+        refresh()
+        onChange?()
+    }
+
+    @objc private func clearAutoExceptions() {
+        store.clearAutoExceptions()
+        refresh()
+        onChange?()
+    }
+
+    @objc private func clearAllExceptions() {
+        guard let window = window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Очистить все слова-исключения?"
+        alert.informativeText =
+            "Будут удалены и ручные, и автодобавленные исключения, "
+            + "а также счётчики автообучения."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Очистить")
+        alert.addButton(withTitle: "Отмена")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn,
+                  let self = self else { return }
+            self.store.clearAll()
+            self.refresh()
+            self.onChange?()
+        }
     }
 
     @objc private func closeWindow() {
@@ -4069,12 +2427,24 @@ final class WordExceptionsWindowController: NSWindowController,
                    viewFor tableColumn: NSTableColumn?,
                    row: Int) -> NSView? {
         guard row >= 0, row < words.count else { return nil }
+        let word = words[row]
+        let isSourceCol = tableColumn?.identifier == Self.sourceColumnID
 
         let cell = NSTableCellView()
-        cell.identifier = NSUserInterfaceItemIdentifier("WordCell")
+        cell.identifier = isSourceCol
+            ? NSUserInterfaceItemIdentifier("SourceCell")
+            : NSUserInterfaceItemIdentifier("WordCell")
 
-        let label = NSTextField(labelWithString: words[row])
-        label.font = .systemFont(ofSize: 13)
+        let label = NSTextField(labelWithString: "")
+        if isSourceCol {
+            let auto = store.isAutoLearned(word)
+            label.stringValue = auto ? "Авто" : "Вручную"
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = auto ? .controlAccentColor : .secondaryLabelColor
+        } else {
+            label.stringValue = word
+            label.font = .systemFont(ofSize: 13)
+        }
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(label)
@@ -4091,7 +2461,7 @@ final class WordExceptionsWindowController: NSWindowController,
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        removeButton.isEnabled = table.selectedRow >= 0
+        removeButton.isEnabled = !table.selectedRowIndexes.isEmpty
     }
 }
 

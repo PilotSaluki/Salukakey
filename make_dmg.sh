@@ -5,7 +5,7 @@
 #  Usage:
 #    ./make_dmg.sh
 #
-#  Produces SalukaKey-v1.2.0.dmg: a compressed UDZO disk image whose
+#  Produces SalukaKey-v1.2.1.dmg: a compressed UDZO disk image whose
 #  Finder window shows the app on the left, an arrow, and an
 #  /Applications alias on the right, over a generated banner.
 # ══════════════════════════════════════════════════════════════

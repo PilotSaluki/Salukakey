@@ -6,28 +6,32 @@
 #    chmod +x build.sh
 #    ./build.sh
 #
-#  The script compiles Sources/main.swift, creates a standard
-#  macOS application bundle, and optionally signs it.
+#  The script compiles Sources/LayoutCore.swift + Sources/main.swift,
+#  creates a standard macOS application bundle, and optionally signs it.
 # ══════════════════════════════════════════════════════════════
 
 set -euo pipefail
 
 APP_NAME="SalukaKey"
 BUNDLE_NAME="${APP_NAME}.app"
-SRC="Sources/main.swift"
+SRCS=("Sources/LayoutCore.swift" "Sources/main.swift")
 PLIST="Info.plist"
+MODULE_CACHE="${SALUKA_MODULE_CACHE:-/tmp/salukakey-module-cache}"
 
 # Directories inside the .app bundle
 CONTENTS="${BUNDLE_NAME}/Contents"
 MACOS="${CONTENTS}/MacOS"
 RESOURCES="${CONTENTS}/Resources"
 
-echo "🔨 Compiling ${SRC} ..."
+echo "🔨 Compiling ${SRCS[*]} ..."
 
-# Compile the Swift source
+mkdir -p "${MODULE_CACHE}"
+
+# Compile the Swift sources
 swiftc -O \
+    -module-cache-path "${MODULE_CACHE}" \
     -o "${APP_NAME}" \
-    "${SRC}" \
+    "${SRCS[@]}" \
     -framework AppKit \
     -framework Carbon
 
